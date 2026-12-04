@@ -10,10 +10,15 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 totaldrop-core = { path = "../crates/totaldrop-core" }
 totaldrop-proto = { path = "../crates/totaldrop-proto" }
 totaldrop-l10n = { path = "../crates/totaldrop-l10n" }
 totaldrop-windows-bridge = { path = "../crates/totaldrop-windows-bridge" }
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [[bin]]
 name = "path"
@@ -88,6 +93,13 @@ bench = false
 [[bin]]
 name = "windows_ndjson"
 path = "fuzz_targets/windows_ndjson.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "windows_ffi_com"
+path = "fuzz_targets/windows_ffi_com.rs"
 test = false
 doc = false
 bench = false

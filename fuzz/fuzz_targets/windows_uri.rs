@@ -10,7 +10,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use totaldrop_proto::{MAX_LINK_BYTES, TransferCode, strip_invisible_format};
-use totaldrop_windows_bridge::{UriValidationError, ValidatedCode};
+use totaldrop_windows_bridge::{UriValidationError, ValidatedCode, code_word_completions};
 
 fuzz_target!(|data: &[u8]| {
     // Deterministically synthesize a valid 2- or 3-word numeric transfer code
@@ -38,21 +38,88 @@ fuzz_target!(|data: &[u8]| {
     };
 
     check_input(s);
+    check_code_word_completions(s);
 
     if s.len() <= MAX_LINK_BYTES + 32 {
         for wrapped in [
             format!("totaldrop://r/{s}"),
+            format!("TOTALDROP://R/{s}"),
             format!("https://totaldrop.app/r#{s}"),
+            format!("HTTPS://TOTALDROP.APP/r#{s}"),
             format!("totaldrop:{s}"),
+            format!("TotalDrop:{s}"),
         ] {
             check_activation_uri(&wrapped);
         }
     }
 });
 
+fn strip_ascii_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        text.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn normalize_activation_prefix(raw: &str) -> String {
+    let stripped = strip_invisible_format(raw);
+    let trimmed = stripped.trim();
+
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "https://totaldrop.app")
+        && let Some(after_r) = rest.strip_prefix("/r#")
+    {
+        return format!("https://totaldrop.app/r#{after_r}");
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "http://totaldrop.app")
+        && let Some(after_r) = rest.strip_prefix("/r#")
+    {
+        return format!("http://totaldrop.app/r#{after_r}");
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "totaldrop://r/") {
+        return format!("totaldrop://r/{rest}");
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "totaldrop:") {
+        return format!("totaldrop:{rest}");
+    }
+
+    trimmed.to_owned()
+}
+
+fn has_activation_scheme_prefix(trimmed: &str) -> bool {
+    strip_ascii_prefix_ignore_case(trimmed, "totaldrop:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some()
+}
+
+fn check_code_word_completions(s: &str) {
+    assert!(code_word_completions(s, 0).is_empty());
+    let norm = s.trim().to_lowercase();
+    let valid_prefix = !norm.is_empty() && norm.chars().all(|c| c.is_ascii_lowercase());
+    for limit in [1usize, 4, 16] {
+        let out = code_word_completions(s, limit);
+        assert!(out.len() <= limit);
+        if !valid_prefix {
+            assert!(out.is_empty());
+        } else {
+            for word in &out {
+                assert!(word.is_ascii());
+                assert!(word.starts_with(&norm));
+                assert_eq!(*word, word.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
 fn check_activation_uri(s: &str) {
     let uri_res = ValidatedCode::from_activation_uri(s);
-    let proto_link = TransferCode::from_link(s).map(|c| ValidatedCode::from_proto(&c));
+    let normalized = normalize_activation_prefix(s);
+    let proto_link = if s.len() <= MAX_LINK_BYTES && !normalized.is_empty() {
+        TransferCode::from_link(&normalized).map(|c| ValidatedCode::from_proto(&c))
+    } else {
+        None
+    };
     assert_eq!(uri_res.as_ref().ok().cloned(), proto_link);
 
     match &uri_res {
@@ -68,7 +135,7 @@ fn check_activation_uri(s: &str) {
                         limit: MAX_LINK_BYTES,
                     }
                 );
-            } else if strip_invisible_format(s).trim().is_empty() {
+            } else if normalized.is_empty() {
                 assert_eq!(*err, UriValidationError::Empty);
             } else {
                 assert_eq!(*err, UriValidationError::InvalidActivationLink);
@@ -80,11 +147,26 @@ fn check_activation_uri(s: &str) {
 fn check_input(s: &str) {
     check_activation_uri(s);
 
-    // 2. Interactive user input equivalence: `from_link(s)` or `parse(s)`.
+    // 2. Interactive user input equivalence: `from_link(normalized)` or `parse(normalized)`.
     let user_res = ValidatedCode::from_user_input(s);
-    let expected_user = TransferCode::from_link(s)
-        .or_else(|| TransferCode::parse(s).ok())
-        .map(|c| ValidatedCode::from_proto(&c));
+    let normalized = normalize_activation_prefix(s);
+    let expected_user = if s.len() <= MAX_LINK_BYTES && !normalized.is_empty() {
+        TransferCode::from_link(&normalized)
+            .or_else(|| {
+                if has_activation_scheme_prefix(&normalized) {
+                    None
+                } else {
+                    TransferCode::parse(&normalized).ok()
+                }
+            })
+            .map(|c| ValidatedCode::from_proto(&c))
+    } else if !normalized.is_empty() && !has_activation_scheme_prefix(&normalized) {
+        TransferCode::parse(&normalized)
+            .ok()
+            .map(|c| ValidatedCode::from_proto(&c))
+    } else {
+        None
+    };
     assert_eq!(user_res.as_ref().ok().cloned(), expected_user);
 
     match &user_res {
@@ -92,17 +174,12 @@ fn check_input(s: &str) {
         Err(err) => {
             assert!(!err.l10n_key().is_empty());
             assert!(!err.to_string().is_empty());
-            let stripped = strip_invisible_format(s);
-            let trimmed = stripped.trim();
-            if trimmed.is_empty() {
+            if normalized.is_empty() {
                 assert_eq!(*err, UriValidationError::Empty);
-            } else if trimmed.starts_with("totaldrop:")
-                || trimmed.starts_with("https://")
-                || trimmed.starts_with("http://")
-            {
+            } else if has_activation_scheme_prefix(&normalized) {
                 assert_eq!(*err, UriValidationError::InvalidActivationLink);
             } else {
-                let code_err = TransferCode::parse(s)
+                let code_err = TransferCode::parse(&normalized)
                     .expect_err("from_user_input error on non-link must fail TransferCode::parse");
                 assert_eq!(*err, UriValidationError::from(code_err));
             }
@@ -110,7 +187,7 @@ fn check_input(s: &str) {
     }
 
     // 3. Clipboard extraction exact invariants (strict superset of `TransferCode::find`
-    //    with token-embedded link precedence).
+    //    with case-insensitive token-embedded link precedence).
     let clip_res = ValidatedCode::from_clipboard_text(s);
     let trimmed = s.trim();
     assert_eq!(
@@ -118,8 +195,13 @@ fn check_input(s: &str) {
         clip_res == Err(UriValidationError::Empty)
     );
 
-    let link_trimmed = TransferCode::from_link(trimmed).map(|c| ValidatedCode::from_proto(&c));
-    let found = TransferCode::find(s).map(|c| ValidatedCode::from_proto(&c));
+    let norm_trimmed = normalize_activation_prefix(trimmed);
+    let link_trimmed = if trimmed.len() <= MAX_LINK_BYTES && !norm_trimmed.is_empty() {
+        TransferCode::from_link(&norm_trimmed).map(|c| ValidatedCode::from_proto(&c))
+    } else {
+        None
+    };
+    let found = TransferCode::find(trimmed).map(|c| ValidatedCode::from_proto(&c));
 
     if let Some(expected) = &link_trimmed {
         assert_eq!(clip_res.as_ref().ok(), Some(expected));
@@ -135,10 +217,11 @@ fn check_input(s: &str) {
                 let has_token_link = trimmed.split_whitespace().any(|token| {
                     let clean = token
                         .trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '.'));
-                    (clean.starts_with("https://totaldrop.app/r#")
-                        || clean.starts_with("http://totaldrop.app/r#")
-                        || clean.starts_with("totaldrop://r/"))
-                        && TransferCode::from_link(clean)
+                    let norm_tok = normalize_activation_prefix(clean);
+                    (norm_tok.starts_with("https://totaldrop.app/r#")
+                        || norm_tok.starts_with("http://totaldrop.app/r#")
+                        || norm_tok.starts_with("totaldrop://r/"))
+                        && TransferCode::from_link(&norm_tok)
                             .map(|c| ValidatedCode::from_proto(&c))
                             .as_ref()
                             == Some(validated)

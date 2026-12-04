@@ -10,7 +10,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use totaldrop_windows_bridge::{
-    ActivationEnvelope, ActivationError, IpcFrameDecoder, MAX_IPC_FRAME_BYTES,
+    ActivationEnvelope, ActivationError, IpcFrameDecoder, MAX_IPC_FRAME_BYTES, WinUiWindowRouter,
+    WindowsLocalizer,
 };
 
 const SINGLE_BYTE_STREAM_LIMIT: usize = 8_192;
@@ -31,6 +32,18 @@ fuzz_target!(|data: &[u8]| {
     if data.len() <= SINGLE_BYTE_STREAM_LIMIT {
         assert_eq!(stream, decode_stream(data, &[1]));
     }
+
+    // Exercise `WinUiWindowRouter::ingest_ipc_bytes`, `finish_ipc_eof`, and
+    // bounded NDJSON outbox draining against the same arbitrary byte stream.
+    let mut router = WinUiWindowRouter::new(
+        1,
+        WindowsLocalizer::new(["en-US"], Some("en-US")),
+        "0.2.0-beta.5",
+        true,
+    );
+    let _ = router.ingest_ipc_bytes(data);
+    let _ = router.finish_ipc_eof();
+    let _ = router.drain_ndjson();
 
     // Verify exact 8-case partition between single-shot `decode_ipc_frame` and
     // streaming `IpcFrameDecoder`.

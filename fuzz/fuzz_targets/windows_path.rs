@@ -14,7 +14,7 @@ use totaldrop_l10n::is_hidden;
 use totaldrop_windows_bridge::activation::{
     LEGACY_MAX_PATH_THRESHOLD_UTF16, MAX_WINDOWS_PATH_UTF16,
 };
-use totaldrop_windows_bridge::{WindowsRootKind, WindowsSelectionPath};
+use totaldrop_windows_bridge::{WindowsRootKind, WindowsSelectionPath, validate_windows_paths};
 
 const RESERVED_DOS_STEMS: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -31,6 +31,14 @@ fuzz_target!(|data: &[u8]| {
     };
 
     if let Ok(parsed) = WindowsSelectionPath::parse(s) {
+        let dedup = validate_windows_paths([
+            parsed.unprefixed_path(),
+            parsed.extended_path(),
+            &parsed.unprefixed_path().to_uppercase(),
+        ]);
+        if let Ok(items) = dedup {
+            assert_eq!(items.len(), 1);
+        }
         check_accepted(parsed);
     }
 
@@ -50,6 +58,11 @@ fuzz_target!(|data: &[u8]| {
         for forbidden in [
             format!(r"\\.\{s}"),
             format!(r"\\?\GLOBALROOT\{s}"),
+            format!(r"\\?\globalroot\{s}"),
+            format!(r"\\?\PIPE\{s}"),
+            format!(r"\\?\pipe\{s}"),
+            format!(r"\\?\volume{{00000000-0000-0000-0000-000000000000}}\{s}"),
+            format!(r"\\?\Volume{{00000000-0000-0000-0000-000000000000}}\{s}"),
             format!(r"C:\{s}\..\file.txt"),
             format!(r"C:\a\{s}:stream"),
             format!(r"C:\{s}\CON.txt"),

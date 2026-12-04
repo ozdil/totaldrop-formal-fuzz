@@ -12,7 +12,7 @@ use totaldrop_core::relay::check_url;
 use totaldrop_windows_bridge::{
     ActivationError, BridgeNetworkConfig, LocalizedTransferError, RegionalPercent, RouterDecision,
     ScreenTarget, TransferViewEvent, ValidatedCode, WinUiBridgeMessage, WinUiFlowDirection,
-    WindowsSelectionPath, WindowsUiBundle, decode_ndjson_stream, encode_ndjson_batch,
+    WindowsLocalizer, WindowsSelectionPath, decode_ndjson_stream, encode_ndjson_batch,
     sanitize_peer_text,
 };
 
@@ -79,7 +79,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(decode_ndjson_stream(&with_crlf), Ok(batch));
     }
 
-    // 5. `totaldrop_core::relay::check_url` security policy invariants.
+    // 5. `totaldrop_core::relay::check_url` & `BridgeNetworkConfig::is_valid_rendezvous_url`
+    //    security policy invariants.
     check_url_invariants(s);
 });
 
@@ -98,41 +99,25 @@ fn synthesize_all_variants(s: &str, raw: &[u8]) -> Vec<WinUiBridgeMessage> {
     let split_idx = floor_char_boundary(s, s.len() / 2);
     let (part_a, part_b) = s.split_at(split_idx);
 
-    let bundle = WindowsUiBundle {
-        language_tag: part_a.to_owned(),
-        region_tag: part_b.to_owned(),
-        flow_direction: if flag {
-            WinUiFlowDirection::RightToLeft
-        } else {
-            WinUiFlowDirection::LeftToRight
-        },
-        has_draft_translations: flag,
-        explorer_send_with: s.to_owned(),
-        app_tagline: part_a.to_owned(),
-        send_title: part_b.to_owned(),
-        send_add_files: s.to_owned(),
-        send_drop_here: part_a.to_owned(),
-        send_drop_hint: part_b.to_owned(),
-        send_strong_code: part_a.to_owned(),
-        send_strong_code_hint: part_b.to_owned(),
-        send_create_code: part_a.to_owned(),
-        send_your_code: part_b.to_owned(),
-        send_copy: part_a.to_owned(),
-        send_share: part_b.to_owned(),
-        receive_title: part_a.to_owned(),
-        receive_code_label: part_b.to_owned(),
-        receive_code_hint: "7-harbor-rocket".to_owned(),
-        receive_paste: part_a.to_owned(),
-        receive_connect: part_b.to_owned(),
-        receive_accept: part_a.to_owned(),
-        receive_decline: part_b.to_owned(),
-        verification_title: part_a.to_owned(),
-        verification_hint: part_b.to_owned(),
-        settings_title: part_a.to_owned(),
-        cancel: part_b.to_owned(),
-        keep_awake_reason: s.to_owned(),
-        version_label: part_a.to_owned(),
+    // Populate all 109 fields of `WindowsUiBundle` from the real localizer and
+    // mutate representative string/bool/enum fields with arbitrary fuzz input.
+    let mut bundle = WindowsLocalizer::new(["en-US"], Some("en-US")).ui_bundle("0.2.0-beta.5");
+    bundle.language_tag = part_a.to_owned();
+    bundle.region_tag = part_b.to_owned();
+    bundle.flow_direction = if flag {
+        WinUiFlowDirection::RightToLeft
+    } else {
+        WinUiFlowDirection::LeftToRight
     };
+    bundle.has_draft_translations = flag;
+    bundle.explorer_send_with = s.to_owned();
+    bundle.app_tagline = part_a.to_owned();
+    bundle.send_title = part_b.to_owned();
+    bundle.send_add_files = s.to_owned();
+    bundle.receive_title = part_a.to_owned();
+    bundle.settings_title = part_b.to_owned();
+    bundle.keep_awake_reason = s.to_owned();
+    bundle.version_label = part_a.to_owned();
 
     let mut batch = vec![
         WinUiBridgeMessage::UiBundleReady(Box::new(bundle)),
@@ -166,6 +151,21 @@ fn synthesize_all_variants(s: &str, raw: &[u8]) -> Vec<WinUiBridgeMessage> {
             },
         }),
         WinUiBridgeMessage::TransferFailed(LocalizedTransferError {
+            kind: if flag {
+                "bad_server".to_owned()
+            } else {
+                part_a.to_owned()
+            },
+            l10n_key: if flag {
+                "errorBadServer".to_owned()
+            } else {
+                part_b.to_owned()
+            },
+            cause: if flag {
+                "causeTimedOut".to_owned()
+            } else {
+                String::new()
+            },
             summary: s.to_owned(),
             cause_detail: if flag { Some(part_b.to_owned()) } else { None },
             technical_english: part_a.to_owned(),
@@ -225,6 +225,21 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
 }
 
 fn check_url_invariants(s: &str) {
+    let bridge_valid = BridgeNetworkConfig::is_valid_rendezvous_url(s);
+    if bridge_valid {
+        assert!(
+            check_url(s).is_ok(),
+            "BridgeNetworkConfig accepted URL rejected by totaldrop_core::relay::check_url: {s:?}"
+        );
+        assert!(
+            s.is_ascii()
+                && !s
+                    .chars()
+                    .any(|c| c.is_ascii_control() || c.is_ascii_whitespace()),
+            "BridgeNetworkConfig accepted non-ASCII/control/whitespace URL: {s:?}"
+        );
+    }
+
     if check_url(s).is_ok() {
         let after_scheme = if let Some(rest) = s.strip_prefix("wss://") {
             rest
@@ -267,10 +282,16 @@ fn check_url_invariants(s: &str) {
             format!("ws://example.com/{s}"),
             format!("http://{s}"),
             format!("https://{s}"),
+            format!("WSS://{s}"),
+            format!("WS://127.0.0.1:4000/{s}"),
         ] {
             assert!(
                 check_url(&rejected).is_err(),
                 "relay::check_url failed to reject adversarial URL: {rejected:?}"
+            );
+            assert!(
+                !BridgeNetworkConfig::is_valid_rendezvous_url(&rejected),
+                "BridgeNetworkConfig failed to reject adversarial URL: {rejected:?}"
             );
         }
     }
@@ -281,8 +302,10 @@ fn check_url_invariants(s: &str) {
         "ws://:8080",
         "ws://127.0.0.2",
         "ws://localhost.evil.com",
+        "wss://example.test/\u{202E}evil",
+        "wss://example.test/a b",
     ] {
-        assert!(check_url(rejected).is_err());
+        assert!(!BridgeNetworkConfig::is_valid_rendezvous_url(rejected));
     }
     for accepted in [
         "wss://rendezvous.totaldrop.app",
@@ -291,10 +314,6 @@ fn check_url_invariants(s: &str) {
         "ws://[::1]:8080",
     ] {
         assert!(check_url(accepted).is_ok());
+        assert!(BridgeNetworkConfig::is_valid_rendezvous_url(accepted));
     }
-
-    // Exercise `BridgeNetworkConfig::is_valid_rendezvous_url` for panic-freedom
-    // only (the vendored `d3c2cb96` snapshot predates delegating it to
-    // `totaldrop_core::relay::check_url`).
-    let _ = BridgeNetworkConfig::is_valid_rendezvous_url(s);
 }
