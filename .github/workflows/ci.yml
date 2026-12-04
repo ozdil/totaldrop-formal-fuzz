@@ -70,7 +70,6 @@ jobs:
           rust-version: "1.99.1"
           manifest-path: fuzz/Cargo.toml
           arguments: --all-features --config deny.toml
-          command-arguments: advisories bans sources
 
   models:
     name: Models
