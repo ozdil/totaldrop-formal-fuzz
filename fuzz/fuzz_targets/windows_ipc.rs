@@ -67,13 +67,9 @@ fuzz_target!(|data: &[u8]| {
                 Err(ActivationError::EnvelopeTooLarge { byte_len: declared })
             );
             verify_oversized_header_prealloc_guard(&data[..4], declared);
-        } else if declared == 0 && payload_len == 0 {
-            assert!(matches!(single, Err(ActivationError::InvalidJson(_))));
-            assert_eq!(stream, Err(ActivationError::MalformedIpcFrame));
         } else if declared == 0 || payload_len < declared {
-            // Case 5 (`declared == 0` with trailing bytes) and Case 6
-            // (truncated frame) both return `MalformedIpcFrame` on both
-            // single-shot and streaming decoders.
+            // Both zero-length headers (`declared == 0`) and truncated frames
+            // return `MalformedIpcFrame` on both single-shot and streaming decoders.
             assert_eq!(single, Err(ActivationError::MalformedIpcFrame));
             assert_eq!(stream, Err(ActivationError::MalformedIpcFrame));
         } else if payload_len == declared {

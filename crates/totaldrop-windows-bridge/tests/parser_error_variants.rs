@@ -3,16 +3,20 @@
 
 //! Exhaustive error-variant integration tests for the pure-Rust Windows bridge
 //! parsers (`AGENTS.md` Rule 2), covering every `ActivationError`,
-//! `WindowsSelectionPath`, `UriValidationError`, NDJSON, and
-//! `totaldrop_core::relay::check_url` rejection variant.
+//! `WindowsSelectionPath`, `UriValidationError`, NDJSON, `IpcFrameDecoder`,
+//! `sanitize_peer_text`, and `totaldrop_core::relay::check_url` rejection
+//! variant.
 
 use std::error::Error as StdError;
 
 use totaldrop_core::relay::check_url;
-use totaldrop_windows_bridge::activation::{MAX_SELECTION_ITEMS, MAX_WINDOWS_PATH_UTF16};
+use totaldrop_windows_bridge::activation::{
+    MAX_SELECTION_ITEMS, MAX_SHARE_TARGET_TEXT_BYTES, MAX_WINDOWS_PATH_UTF16,
+};
 use totaldrop_windows_bridge::{
-    ActivationEnvelope, ActivationError, ScreenTarget, UriValidationError, ValidatedCode,
-    WinUiBridgeMessage, WindowsSelectionPath, decode_ndjson_stream, parse_launch_args,
+    ActivationEnvelope, ActivationError, IpcFrameDecoder, ScreenTarget, UriValidationError,
+    ValidatedCode, WinUiBridgeMessage, WinUiWindowRouter, WindowsLocalizer, WindowsSelectionPath,
+    decode_ndjson_stream, parse_launch_args, sanitize_peer_text,
 };
 
 type TestResult = Result<(), Box<dyn StdError>>;
@@ -27,12 +31,12 @@ fn activation_envelope_and_ndjson_reject_invalid_json_variants() -> TestResult {
         ActivationEnvelope::from_json_bytes(b""),
         Err(ActivationError::InvalidJson(_))
     ));
-    // Single-shot `decode_ipc_frame([0, 0, 0, 0])` forwards an empty payload to
-    // `from_json_bytes(&[])` and returns `InvalidJson`.
-    assert!(matches!(
+    // Single-shot `decode_ipc_frame([0, 0, 0, 0])` matches `IpcFrameDecoder`
+    // by rejecting zero-length frames as `MalformedIpcFrame`.
+    assert_eq!(
         ActivationEnvelope::decode_ipc_frame(&[0, 0, 0, 0]),
-        Err(ActivationError::InvalidJson(_))
-    ));
+        Err(ActivationError::MalformedIpcFrame)
+    );
 
     // NDJSON single-line parser must reject empty, multiline, interior CR, and
     // malformed JSON payloads with `ActivationError::InvalidJson`.
@@ -71,7 +75,7 @@ fn activation_envelope_and_ndjson_reject_invalid_json_variants() -> TestResult {
 }
 
 #[test]
-fn explorer_selection_rejects_empty_and_over_limit_selections() {
+fn explorer_selection_rejects_empty_over_limit_and_oversized_share_text() -> TestResult {
     assert_eq!(
         ActivationEnvelope::explorer_send(Vec::<&str>::new(), None),
         Err(ActivationError::EmptyExplorerSelection)
@@ -100,13 +104,44 @@ fn explorer_selection_rejects_empty_and_over_limit_selections() {
         Err(ActivationError::TooManyItems { count: over_limit })
     );
 
+    // ShareTarget plain text exceeding MAX_SHARE_TARGET_TEXT_BYTES (1 MiB) is
+    // rejected deterministically both on direct construction and JSON ingress.
+    let big_text = "x".repeat(MAX_SHARE_TARGET_TEXT_BYTES + 1);
+    assert!(matches!(
+        ActivationEnvelope::share_target(Vec::<&str>::new(), Some(big_text.clone()), Some(7)),
+        Err(ActivationError::EnvelopeTooLarge { .. })
+    ));
+    let big_share_json = format!(
+        r#"{{"version":1,"initiator_pid":7,"payload":{{"kind":"share_target","paths":[],"text":"{big_text}"}}}}"#
+    );
+    assert!(matches!(
+        ActivationEnvelope::from_json_bytes(big_share_json.as_bytes()),
+        Err(ActivationError::EnvelopeTooLarge { .. })
+    ));
+
+    // Case-insensitive duplicate paths in JSON envelopes are deduplicated to
+    // match NTFS/Explorer semantics.
+    let dup_json = br#"{"version":1,"initiator_pid":1,"payload":{"kind":"explorer_send","paths":["C:\\Users\\Demo.txt","c:\\users\\demo.txt","C:\\Users\\Other.txt"]}}"#;
+    let parsed = ActivationEnvelope::from_json_bytes(dup_json)?;
+    match parsed.payload {
+        totaldrop_windows_bridge::ActivationPayload::ExplorerSend { paths } => {
+            let [first, second] = paths.as_slice() else {
+                return Err(format!("expected 2 deduplicated paths, got {}", paths.len()).into());
+            };
+            assert_eq!(first.safe_display_path(), r"C:\Users\Demo.txt");
+            assert_eq!(second.safe_display_path(), r"C:\Users\Other.txt");
+        }
+        other => return Err(format!("expected ExplorerSend, got {other:?}").into()),
+    }
+
     // Confirm valid non-empty screen envelopes remain unaffected.
     let valid_screen = ActivationEnvelope::open_screen(ScreenTarget::Settings, None);
     assert_eq!(valid_screen.version, 1);
+    Ok(())
 }
 
 #[test]
-fn windows_selection_path_reports_all_eight_error_variants() {
+fn windows_selection_path_reports_all_eight_error_variants_and_verbatim_cases() -> TestResult {
     // 1. EmptyPath
     assert_eq!(
         WindowsSelectionPath::parse(""),
@@ -116,6 +151,20 @@ fn windows_selection_path_reports_all_eight_error_variants() {
         WindowsSelectionPath::parse(r"\\?\"),
         Err(ActivationError::EmptyPath)
     );
+    // Verbatim paths must reject interior empty segments (`\\`) rather than collapsing them.
+    assert_eq!(
+        WindowsSelectionPath::parse(r"\\?\C:\Users\\file.txt"),
+        Err(ActivationError::ForbiddenSegmentCharacter('\\'))
+    );
+    assert_eq!(
+        WindowsSelectionPath::parse(r"\\?\UNC\server\share\\file.txt"),
+        Err(ActivationError::ForbiddenSegmentCharacter('\\'))
+    );
+
+    // Lowercase `\\?\unc\` is accepted and normalized to canonical `\\?\UNC\`.
+    let unc = WindowsSelectionPath::parse(r"\\?\unc\fileserver\share\notes.txt")?;
+    assert_eq!(unc.safe_display_path(), r"\\fileserver\share\notes.txt");
+    assert_eq!(unc.extended_path(), r"\\?\UNC\fileserver\share\notes.txt");
 
     // 2. ControlCharacter (C0, DEL, C1)
     for bad in [
@@ -167,12 +216,15 @@ fn windows_selection_path_reports_all_eight_error_variants() {
         );
     }
 
-    // 5. DeviceNamespaceForbidden (device prefixes + DOS reserved stems)
+    // 5. DeviceNamespaceForbidden (device prefixes + lowercase + DOS reserved stems)
     for bad in [
         r"\\.\PhysicalDrive0",
         r"\\.\pipe\totaldrop",
         r"\\?\GLOBALROOT\Device\Harddisk0\DR0",
+        r"\\?\globalroot\Device\Harddisk0\DR0",
+        r"\\?\pipe\LOCAL\app.totaldrop.TotalDrop.v1.1",
         r"\\?\Volume{00000000-0000-0000-0000-000000000000}\file.txt",
+        r"\\?\volume{00000000-0000-0000-0000-000000000000}\file.txt",
         r"C:\Users\CON",
         r"C:\Users\CON.txt",
         r"C:\Users\prn.tar.gz",
@@ -233,6 +285,61 @@ fn windows_selection_path_reports_all_eight_error_variants() {
             "expected TrailingDotOrSpace for {bad:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn ipc_decoder_and_router_preserve_valid_frame_before_trailing_corrupt_frame() -> TestResult {
+    let valid_env = ActivationEnvelope::open_screen(ScreenTarget::Receive, Some(10));
+    let mut coalesced = valid_env.encode_ipc_frame()?;
+    // Append a malformed zero-length frame directly after the valid frame.
+    coalesced.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut decoder = IpcFrameDecoder::new();
+    let (decoded, trailing_err) = decoder.push_bytes_partial(&coalesced);
+    assert_eq!(decoded.as_slice(), &[valid_env]);
+    assert_eq!(trailing_err, Some(ActivationError::MalformedIpcFrame));
+
+    let mut router = WinUiWindowRouter::new(
+        1,
+        WindowsLocalizer::new(["en-US"], Some("en-US")),
+        "0.1.0-beta.1",
+        true,
+    );
+    let _ = router.drain_ndjson()?;
+    let res = router.ingest_ipc_bytes(&coalesced);
+    assert_eq!(res, Err(ActivationError::MalformedIpcFrame));
+    // Router outbox must still have emitted the valid preceding activation's messages.
+    let drained = router.drain_ndjson()?;
+    assert!(
+        drained.contains("receive"),
+        "expected preceding valid frame to be routed before returning trailing error, got: {drained:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sanitize_peer_text_truncates_on_clean_token_boundaries_without_splitting_escapes() {
+    // Place an RLO char right across the 16_384 char preview boundary so a naive
+    // post-escape `.take(16_384)` would have split `<U+202E>` into `<U+20`.
+    let mut hostile = "a".repeat(16_381);
+    hostile.push('\u{202E}');
+    hostile.push_str("tail");
+
+    let sanitized = sanitize_peer_text(&hostile);
+    assert!(sanitized.has_hidden_controls);
+    assert!(sanitized.shortened);
+    assert!(
+        !sanitized.display_text.ends_with("<U+")
+            && !sanitized.display_text.ends_with("<U+2")
+            && !sanitized.display_text.ends_with("<U+20")
+            && !sanitized.display_text.ends_with("<U+202")
+            && !sanitized.display_text.ends_with("<U+202E"),
+        "preview must never slice mid-escape token: {:?}",
+        sanitized
+            .display_text
+            .get(sanitized.display_text.len().saturating_sub(16)..)
+    );
 }
 
 #[test]

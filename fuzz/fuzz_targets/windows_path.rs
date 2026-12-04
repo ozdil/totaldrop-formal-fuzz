@@ -48,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
             format!(r"\\?\C:\{s}"),
             format!(r"\\srv\shr\{s}"),
             format!(r"\\?\UNC\srv\shr\{s}"),
+            format!(r"\\?\unc\srv\shr\{s}"),
         ] {
             if let Ok(parsed) = WindowsSelectionPath::parse(&probe) {
                 check_accepted(parsed);
@@ -63,6 +64,8 @@ fuzz_target!(|data: &[u8]| {
             format!(r"\\?\pipe\{s}"),
             format!(r"\\?\volume{{00000000-0000-0000-0000-000000000000}}\{s}"),
             format!(r"\\?\Volume{{00000000-0000-0000-0000-000000000000}}\{s}"),
+            format!(r"\\?\C:\a\\{s}"),
+            format!(r"\\?\unc\srv\shr\a\\{s}"),
             format!(r"C:\{s}\..\file.txt"),
             format!(r"C:\a\{s}:stream"),
             format!(r"C:\{s}\CON.txt"),
