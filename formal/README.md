@@ -2,7 +2,10 @@
 
 This folder holds the Tamarin model of the account design
 ([account.md](../docs/account.md),
-[decision 0013](../docs/decisions/0013-ghost-ring-account.md)) (#251).
+[decision 0013](../docs/decisions/0013-ghost-ring-account.md)) (#251;
+relative `../docs/` paths match the umbrella `totaldrop` repository layout,
+while canonical copies live in `totaldrop-core` under `docs/accounts.md` and
+`docs/decisions/0013-ghost-ring-accounts.md`).
 Before any code is written, the design's security claims are proven or
 refuted here as lemmas.
 
